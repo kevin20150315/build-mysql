@@ -1,0 +1,56 @@
+name: Build MySQL8.0 aarch64 glibc2.17
+on:
+  workflow_dispatch: # 手动触发，适合测试
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Build in centos7 aarch64 container
+        run: |
+          docker run --rm --platform linux/arm64 centos:7 bash -c '
+            set -e
+            # 基础依赖 + scl 源
+            yum install -y centos-release-scl epel-release
+            yum install -y git devtoolset-11 devtoolset-11-gcc-c++ bison ncurses-devel openssl-devel libaio-devel perl cmake3 wget tar xz
+
+            # 启用高版本 gcc
+            source /opt/rh/devtoolset-11/enable
+            gcc -v
+
+            # 拉取 mysql 源码
+            git clone https://github.com/mysql/mysql-server.git
+            cd mysql-server
+            git checkout mysql-8.0.46
+            git submodule update --init --recursive
+
+            mkdir build && cd build
+            cmake3 .. \
+              -DCMAKE_INSTALL_PREFIX=/opt/mysql-8.0.46-aarch64-glibc217 \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DWITH_BOOST=auto \
+              -DWITH_SSL=system \
+              -DENABLED_LOCAL_INFILE=ON \
+              -DCMAKE_C_FLAGS="-march=armv8-a" \
+              -DCMAKE_CXX_FLAGS="-march=armv8-a"
+
+            make -j$(nproc)
+            make install
+
+            # 打包
+            cd /opt
+            tar -Jcvf mysql-8.0.46-aarch64-glibc217.tar.xz mysql-8.0.46-aarch64-glibc217
+          '
+          # 把包拷贝出来（你可以调整容器挂载）
+          # 这里简化：可以挂载工作目录，把产物输出到 $GITHUB_WORKSPACE
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mysql-aarch64-glibc217
+          path: ./mysql-*.tar.xz
