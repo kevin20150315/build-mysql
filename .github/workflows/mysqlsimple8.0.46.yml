@@ -1,7 +1,12 @@
-name: Build MySQL 8.0.46 for ARM64 (CentOS 7v1.0)
+name: Build MySQL 8.0 for ARM64 (glibc 2.17 / CentOS 7)
 
 on:
   workflow_dispatch:
+    inputs:
+      mysql_version:
+        description: 'MySQL 8.0.x 版本号'
+        default: '8.0.46'
+        required: true
   push:
     paths:
       - ".github/workflows/build-mysql-arm64-centos7.yml"
@@ -12,24 +17,34 @@ on:
 permissions:
   contents: read
 
+# 同一分支只保留最新一次运行，避免重复烧 ARM 构建分钟
+concurrency:
+  group: mysql-arm64-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
-    # GitHub-hosted ARM64 runner; Conda toolchain targets glibc 2.17 (CentOS 7 baseline)
+    # Conda toolchain targets glibc 2.17 (CentOS 7 baseline)
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 360
+    timeout-minutes: 480
     env:
-      MYSQL_VERSION: 8.0.46
+      MYSQL_VERSION: ${{ inputs.mysql_version || '8.0.46' }}
 
     steps:
-      # ── Cache micromamba packages to speed up repeated builds ──────────────
-      - name: Cache micromamba packages
+      # 需要 checkout：一是让 hashFiles 能真正取到文件，二是能读 cmake/boost.cmake
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Cache micromamba downloads
         uses: actions/cache@v4
         with:
           path: ~/.local/share/mamba
-          key: mamba-${{ runner.os }}-${{ hashFiles('.github/workflows/build-mysql-arm64-centos7.yml') }}
+          key: mamba-aarch64-${{ hashFiles('.github/workflows/build-mysql-arm64-centos7.yml') }}
+          restore-keys: mamba-aarch64-
 
-      # ── Install cross-compilation toolchain targeting glibc 2.17 ──────────
-      - name: Install ARM64 build toolchain and dependencies
+      - name: Install ARM64 toolchain (glibc 2.17 sysroot)
         uses: mamba-org/setup-micromamba@v2
         with:
           environment-name: mysql-build
@@ -42,6 +57,7 @@ jobs:
             ninja
             bison
             perl
+            python
             libaio
             ncurses
             openssl
@@ -49,9 +65,9 @@ jobs:
             patchelf
             binutils
           init-shell: bash
+          cache-downloads: true
 
-      # ── Sanity checks ───────────────────────────────────────────────────────
-      - name: Check hosted runner and target toolchain
+      - name: Check runner and toolchain
         shell: bash -el {0}
         run: |
           set -euo pipefail
@@ -59,11 +75,9 @@ jobs:
           test -n "$CONDA_PREFIX"
           aarch64-conda-linux-gnu-gcc --version | head -n1
           cmake --version | head -n1
-          aarch64-conda-linux-gnu-gcc -print-sysroot
-          printf 'Hosted runner glibc: '
-          getconf GNU_LIBC_VERSION
+          echo "sysroot: $(aarch64-conda-linux-gnu-gcc -print-sysroot)"
+          printf 'runner glibc: '; getconf GNU_LIBC_VERSION
 
-      # ── Fetch MySQL source ──────────────────────────────────────────────────
       - name: Download MySQL source
         shell: bash -el {0}
         run: |
@@ -71,50 +85,48 @@ jobs:
           curl --fail --location --retry 3 \
             "https://dev.mysql.com/get/Downloads/MySQL-8.0/mysql-${MYSQL_VERSION}.tar.gz" \
             --output mysql-source.tar.gz
+          file mysql-source.tar.gz
           tar -xzf mysql-source.tar.gz
 
-      # ── Fetch Boost 1.77 manually and pin the exact include root ────────────
-      - name: Download required Boost version
+      # 从源码里解析 Boost 版本，避免硬编码；失败则回退 1.77.0
+      - name: Resolve and download Boost
         shell: bash -el {0}
-        env:
-          HTTPS_PROXY: ${{ secrets.HTTPS_PROXY }}
-          https_proxy: ${{ secrets.HTTPS_PROXY }}
         run: |
           set -euo pipefail
+          SRC="mysql-${MYSQL_VERSION}"
+
+          MAJ=$(grep -oP 'set\(BOOST_MAJOR_VERSION "\K[0-9]+' "$SRC/cmake/boost.cmake" || true)
+          MIN=$(grep -oP 'set\(BOOST_MINOR_VERSION "\K[0-9]+' "$SRC/cmake/boost.cmake" || true)
+          PAT=$(grep -oP 'set\(BOOST_PATCH_VERSION "\K[0-9]+' "$SRC/cmake/boost.cmake" || true)
+          BOOST_VER="${MAJ:-1}.${MIN:-77}.${PAT:-0}"
+          BOOST_UNDER=$(echo "$BOOST_VER" | tr '.' '_')
+          echo "Required Boost: $BOOST_VER"
+
           rm -rf "$RUNNER_TEMP/boost"
           mkdir -p "$RUNNER_TEMP/boost"
-
           curl --fail --location --retry 5 --retry-all-errors \
-            "https://archives.boost.io/release/1.77.0/source/boost_1_77_0.tar.bz2" \
-            --output "$RUNNER_TEMP/boost/boost_1_77_0.tar.bz2"
+            "https://archives.boost.io/release/${BOOST_VER}/source/boost_${BOOST_UNDER}.tar.gz" \
+            --output "$RUNNER_TEMP/boost/boost_${BOOST_UNDER}.tar.gz"
+          file "$RUNNER_TEMP/boost/boost_${BOOST_UNDER}.tar.gz"
+          tar -xzf "$RUNNER_TEMP/boost/boost_${BOOST_UNDER}.tar.gz" -C "$RUNNER_TEMP/boost"
 
-          # 防止代理返回 HTML 错误页被当成压缩包
-          file "$RUNNER_TEMP/boost/boost_1_77_0.tar.bz2"
-
-          tar -xjf "$RUNNER_TEMP/boost/boost_1_77_0.tar.bz2" -C "$RUNNER_TEMP/boost"
-
-          # 兼容两种压缩包结构：有/无顶层 boost_1_77_0 目录
-          if [ -f "$RUNNER_TEMP/boost/boost_1_77_0/boost/version.hpp" ]; then
-            BOOST_DIR="$RUNNER_TEMP/boost/boost_1_77_0"
+          # 兼容有/无顶层 boost_x_y_z 目录两种打包结构
+          if [ -f "$RUNNER_TEMP/boost/boost_${BOOST_UNDER}/boost/version.hpp" ]; then
+            BOOST_DIR="$RUNNER_TEMP/boost/boost_${BOOST_UNDER}"
           elif [ -f "$RUNNER_TEMP/boost/boost/version.hpp" ]; then
             BOOST_DIR="$RUNNER_TEMP/boost"
           else
-            echo "Boost extraction layout not recognized:"
-            find "$RUNNER_TEMP/boost" -maxdepth 3 | head -50
-            exit 1
+            echo "Unrecognized Boost layout:"; find "$RUNNER_TEMP/boost" -maxdepth 3 | head -50; exit 1
           fi
+          grep -q "BOOST_LIB_VERSION" "$BOOST_DIR/boost/version.hpp"
 
-          grep -q '#define BOOST_LIB_VERSION "1_77"' "$BOOST_DIR/boost/version.hpp"
-          echo "BOOST_DIR=$BOOST_DIR"
-          echo "BOOST_DIR=$BOOST_DIR" >> "$GITHUB_ENV"
+          echo "BOOST_DIR=$BOOST_DIR" | tee -a "$GITHUB_ENV"
 
-      # ── Configure & compile ─────────────────────────────────────────────────
       - name: Configure and build
         shell: bash -el {0}
         run: |
           set -euo pipefail
           test -d "$BOOST_DIR/boost"
-          ls "$BOOST_DIR/boost/version.hpp"
 
           cmake -S "mysql-${MYSQL_VERSION}" -B build \
             -G Ninja \
@@ -129,6 +141,7 @@ jobs:
             -DFORCE_UNSUPPORTED_COMPILER=ON \
             -DDOWNLOAD_BOOST=0 \
             -DWITH_BOOST="$BOOST_DIR" \
+            -DBOOST_INCLUDE_DIR="$BOOST_DIR" \
             -DWITH_SSL=system \
             -DWITH_ZLIB=system \
             -DWITH_PROTOBUF=bundled \
@@ -136,10 +149,10 @@ jobs:
             -DWITH_UNIT_TESTS=OFF \
             -DWITH_DEBUG=OFF \
             -DINSTALL_MYSQLTESTDIR=
+
           cmake --build build --parallel "$(nproc)"
 
-      # ── Stage, bundle runtime deps, patch RPATH, verify glibc ceiling ──────
-      - name: Stage and package
+      - name: Stage, bundle runtime libs, patch RPATH
         shell: bash -el {0}
         run: |
           set -euo pipefail
@@ -147,100 +160,85 @@ jobs:
           private="$root/lib/private"
           cmake --install build --prefix "$root"
 
-          # Make ldd resolve conda libraries, not the host Ubuntu ones
+          # 让 ldd 解析 conda 的库，而不是宿主 Ubuntu 的
           export LD_LIBRARY_PATH="$CONDA_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-          # Recursively copy every conda-linked .so into lib/private/
           mkdir -p "$private"
           pending=()
-          while IFS= read -r -d '' file; do
-            if readelf -h "$file" >/dev/null 2>&1; then
-              pending+=("$file")
-            fi
+          while IFS= read -r -d '' f; do
+            readelf -h "$f" >/dev/null 2>&1 && pending+=("$f")
           done < <(find "$root" -type f -print0)
 
           while ((${#pending[@]})); do
-            file="${pending[0]}"
-            pending=("${pending[@]:1}")
-            output="$(ldd "$file" 2>&1)" || {
-              printf '%s\n' "$output"
-              exit 1
-            }
-            if grep -q 'not found' <<<"$output"; then
-              printf 'Unresolved dependency in %s:\n%s\n' "$file" "$output"
-              exit 1
-            fi
-            while IFS= read -r dependency; do
-              case "$dependency" in
+            f="${pending[0]}"; pending=("${pending[@]:1}")
+            out="$(ldd "$f" 2>&1)" || { printf '%s\n' "$out"; exit 1; }
+            grep -q 'not found' <<<"$out" && { printf 'Unresolved in %s:\n%s\n' "$f" "$out"; exit 1; }
+            while IFS= read -r dep; do
+              case "$dep" in
                 "$CONDA_PREFIX"/lib/*)
-                  bundled="$private/$(basename "$dependency")"
-                  if [ ! -e "$bundled" ]; then
-                    cp -L "$dependency" "$bundled"
-                    pending+=("$bundled")
-                  fi
+                  dst="$private/$(basename "$dep")"
+                  if [ ! -e "$dst" ]; then cp -L "$dep" "$dst"; pending+=("$dst"); fi
                   ;;
               esac
-            done < <(awk '/=> \// { print $3 } /^[[:space:]]*\// { print $1 }' <<<"$output")
+            done < <(awk '/=> \// { print $3 } /^[[:space:]]*\// { print $1 }' <<<"$out")
           done
 
-          # Hard assertion: C++ runtime MUST be bundled,
-          # otherwise CentOS 7's libstdc++ (max GLIBCXX_3.4.19) will fail
+          # C++ 运行时必须随包，否则 CentOS 7 的 libstdc++ 满足不了符号
           for lib in libstdc++.so.6 libgcc_s.so.1; do
-            test -e "$private/$lib" || {
-              printf 'ERROR: %s not bundled — package will fail on CentOS 7\n' "$lib"
-              exit 1
-            }
+            test -e "$private/$lib" || { printf 'ERROR: %s not bundled\n' "$lib"; exit 1; }
           done
 
-          # Rewrite RPATH so every binary finds its bundled libraries
-          while IFS= read -r -d '' file; do
-            if ! readelf -h "$file" >/dev/null 2>&1; then
-              continue
-            fi
-            relative_private="$(realpath --relative-to="$(dirname "$file")" "$private")"
-            relative_lib="$(realpath --relative-to="$(dirname "$file")" "$root/lib")"
-            patchelf --set-rpath "\$ORIGIN:\$ORIGIN/$relative_private:\$ORIGIN/$relative_lib" "$file"
+          while IFS= read -r -d '' f; do
+            readelf -h "$f" >/dev/null 2>&1 || continue
+            rp="$(realpath --relative-to="$(dirname "$f")" "$private")"
+            rl="$(realpath --relative-to="$(dirname "$f")" "$root/lib")"
+            patchelf --set-rpath "\$ORIGIN:\$ORIGIN/$rp:\$ORIGIN/$rl" "$f"
           done < <(find "$root" -type f -print0)
 
-          # ── Verify glibc symbol ceiling (must be ≤ 2.17) ──────────────────
-          max_glibc="$(
-            find "$root" -type f -print0 |
-              while IFS= read -r -d '' file; do
-                readelf --version-info "$file" 2>/dev/null |
-                  grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' |
-                  sed 's/^GLIBC_//' || true
-              done |
-              sort -Vu |
-              tail -n1
-          )"
-          if [ -n "$max_glibc" ] &&
-            [ "$(printf '2.17\n%s\n' "$max_glibc" | sort -V | tail -n1)" != "2.17" ]; then
-            printf 'FATAL: Target requires GLIBC_%s; maximum allowed is GLIBC_2.17\n' "$max_glibc"
-            exit 1
+          # glibc 符号上限必须 ≤ 2.17
+          max_glibc="$(find "$root" -type f -print0 | while IFS= read -r -d '' f; do
+              readelf --version-info "$f" 2>/dev/null | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBC_//' || true
+            done | sort -Vu | tail -n1)"
+          if [ -n "$max_glibc" ] && [ "$(printf '2.17\n%s\n' "$max_glibc" | sort -V | tail -n1)" != "2.17" ]; then
+            printf 'FATAL: needs GLIBC_%s, max allowed 2.17\n' "$max_glibc"; exit 1
           fi
-          printf 'Highest GLIBC_ symbol : %s\n' "${max_glibc:-none}"
+          printf 'Highest GLIBC_ symbol: %s\n' "${max_glibc:-none}"
 
-          # ── Report GLIBCXX_ / GCC_ symbols (satisfied by bundled libs) ────
-          max_cxx_symbol="$(
-            find "$root" -type f -print0 |
-              while IFS= read -r -d '' file; do
-                readelf --version-info "$file" 2>/dev/null |
-                  grep -oE 'GLIBCXX_[0-9]+(\.[0-9]+)+|GCC_[0-9]+(\.[0-9]+)+' || true
-              done |
-              sort -Vu |
-              tail -n1
-          )"
-          printf 'Highest GLIBCXX_/GCC_ symbol: %s\n' "${max_cxx_symbol:-none}"
+          max_cxx="$(find "$root" -type f -print0 | while IFS= read -r -d '' f; do
+              readelf --version-info "$f" 2>/dev/null | grep -oE 'GLIBCXX_[0-9]+(\.[0-9]+)+|GCC_[0-9]+(\.[0-9]+)+' || true
+            done | sort -Vu | tail -n1)"
+          printf 'Highest GLIBCXX_/GCC_ symbol: %s (covered by bundled libs)\n' "${max_cxx:-none}"
 
-          # ── Create final tarball ────────────────────────────────────────────
-          tar -C stage -czf \
-            "mysql-${MYSQL_VERSION}-linux-glibc2.17-aarch64.tar.gz" \
-            usr/local/mysql
+          tar -C stage -czf "mysql-${MYSQL_VERSION}-linux-glibc2.17-aarch64.tar.gz" usr/local/mysql
+          ls -lh mysql-*.tar.gz
 
-      # ── Upload artifact ─────────────────────────────────────────────────────
-      - name: Upload build artifact
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: mysql-${{ env.MYSQL_VERSION }}-linux-glibc2.17-aarch64
           path: mysql-${{ env.MYSQL_VERSION }}-linux-glibc2.17-aarch64.tar.gz
           if-no-files-found: error
+          retention-days: 30
+
+  # 真正的验收：在 glibc 2.17 环境里跑起来
+  verify:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    container:
+      image: centos:7
+    steps:
+      - name: Download artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: mysql-${{ inputs.mysql_version || '8.0.46' }}-linux-glibc2.17-aarch64
+
+      - name: Verify on CentOS 7 (glibc 2.17)
+        run: |
+          set -euo pipefail
+          cat /etc/redhat-release
+          getconf GNU_LIBC_VERSION
+          tar -xzf mysql-*.tar.gz -C /usr/local/
+          ldd /usr/local/mysql/bin/mysqld | grep -E 'not found' && exit 1 || true
+          objdump -T /usr/local/mysql/bin/mysqld | grep -oP 'GLIBC_\S+' | sort -uV | tail -5
+          /usr/local/mysql/bin/mysqld --version
