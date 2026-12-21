@@ -1,0 +1,90 @@
+name: Build MySQL 8.0 aarch64 glibc 2.17
+on:
+  workflow_dispatch:
+    inputs:
+      mysql_tag:
+        description: "MySQL tag e.g. mysql-8.0.46"
+        default: "mysql-8.0.46"
+        required: true
+  push:
+    tags:
+      - "mysql-8.0.*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Build inside centos7 aarch64 container
+        id: build
+        run: |
+          set -e
+          OUT_DIR="${GITHUB_WORKSPACE}/output"
+          mkdir -p "${OUT_DIR}"
+          PKG_NAME="mysql-${{ github.event.inputs.mysql_tag || github.ref_name }}-aarch64-glibc217"
+          TAR_FILE="${PKG_NAME}.tar.xz"
+
+          docker run --rm \
+            --platform linux/arm64 \
+            -v "${OUT_DIR}:/out" \
+            centos:7 bash -c '
+              set -e
+              # 基础源 + scl（centos7 官方源已经归档，必要时换成 vault）
+              yum install -y centos-release-scl epel-release
+              yum install -y git devtoolset-11 devtoolset-11-gcc-c++ \
+                bison ncurses-devel openssl-devel libaio-devel perl wget tar xz
+
+              # 启用高版本 GCC
+              source /opt/rh/devtoolset-11/enable
+              gcc -v
+              g++ -v
+
+              # 拉取官方源码
+              git clone https://github.com/mysql/mysql-server.git
+              cd mysql-server
+              git checkout $1
+              git submodule update --init --recursive
+
+              mkdir build && cd build
+              cmake3 .. \
+                -DCMAKE_INSTALL_PREFIX=/opt/"$2" \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DWITH_BOOST=auto \
+                -DWITH_SSL=system \
+                -DENABLED_LOCAL_INFILE=ON \
+                -DCMAKE_C_FLAGS="-march=armv8-a" \
+                -DCMAKE_CXX_FLAGS="-march=armv8-a"
+
+              make -j$(nproc)
+              make install
+
+              # 校验架构 + glibc 符号
+              echo "==== check architecture ===="
+              file /opt/"$2"/bin/mysqld
+              echo "==== check GLIBC version symbols ===="
+              objdump -p /opt/"$2"/bin/mysqld | grep Version || true
+
+              cd /opt
+              tar -Jcvf /out/"$3" "$2"
+            ' bash "${{ github.event.inputs.mysql_tag || github.ref_name }}" "${PKG_NAME}" "${TAR_FILE}"
+
+          echo "PKG_NAME=${PKG_NAME}" >> $GITHUB_OUTPUT
+          echo "TAR_FILE=${TAR_FILE}" >> $GITHUB_OUTPUT
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.build.outputs.PKG_NAME }}
+          path: output/${{ steps.build.outputs.TAR_FILE }}
+
+      - name: Create Release & attach asset
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: ncipollo/release-action@v1
+        with:
+          artifacts: "output/${{ steps.build.outputs.TAR_FILE }}"
+          generateReleaseNotes: true
