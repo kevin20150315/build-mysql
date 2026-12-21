@@ -1,4 +1,4 @@
-name: Build MySQL 8.0.46 for ARM64 (CentOS 7)
+name: Build MySQL 8.0.46 for ARM64 (CentOS 7v1.0)
 
 on:
   workflow_dispatch:
@@ -73,19 +73,7 @@ jobs:
             --output mysql-source.tar.gz
           tar -xzf mysql-source.tar.gz
 
-      # ── Fetch Boost 1.77 (required by MySQL 8.0.30+) ───────────────────────
-      - name: Download required Boost version
-        shell: bash -el {0}
-        run: |
-          set -euo pipefail
-          curl --fail --location --retry 5 --retry-all-errors \
-            "https://archives.boost.io/release/1.77.0/source/boost_1_77_0.tar.gz" \
-            --output "$RUNNER_TEMP/boost_1_77_0.tar.gz"
-          tar -xzf "$RUNNER_TEMP/boost_1_77_0.tar.gz" -C "$RUNNER_TEMP"
-          grep -q '#define BOOST_LIB_VERSION "1_77"' \
-            "$RUNNER_TEMP/boost_1_77_0/boost/version.hpp"
-
-      # ── Configure & compile ─────────────────────────────────────────────────
+      # ── Configure & compile (Boost downloaded automatically by CMake) ──────
       - name: Configure and build
         shell: bash -el {0}
         run: |
@@ -101,8 +89,8 @@ jobs:
             -DCMAKE_C_COMPILER=aarch64-conda-linux-gnu-cc \
             -DCMAKE_CXX_COMPILER=aarch64-conda-linux-gnu-c++ \
             -DFORCE_UNSUPPORTED_COMPILER=ON \
-            -DDOWNLOAD_BOOST=0 \
-            -DWITH_BOOST="$RUNNER_TEMP/boost_1_77_0" \
+            -DDOWNLOAD_BOOST=1 \
+            -DWITH_BOOST="$RUNNER_TEMP/boost" \
             -DWITH_SSL=system \
             -DWITH_ZLIB=system \
             -DWITH_PROTOBUF=bundled \
