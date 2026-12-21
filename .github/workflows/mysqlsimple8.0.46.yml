@@ -258,7 +258,7 @@ jobs:
           ls -lh mysql-*.tar.gz
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: mysql-${{ env.MYSQL_VERSION }}-linux-glibc2.17-aarch64
           path: mysql-${{ env.MYSQL_VERSION }}-linux-glibc2.17-aarch64.tar.gz
@@ -273,7 +273,7 @@ jobs:
       image: quay.io/centos/centos:7
     steps:
       - name: Download artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v5
         with:
           name: mysql-${{ inputs.mysql_version || '8.0.46' }}-linux-glibc2.17-aarch64
 
