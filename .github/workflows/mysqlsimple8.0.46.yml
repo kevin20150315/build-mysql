@@ -17,21 +17,18 @@ on:
 permissions:
   contents: read
 
-# 同一分支只保留最新一次运行，避免重复烧 ARM 构建分钟
 concurrency:
   group: mysql-arm64-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    # Conda toolchain targets glibc 2.17 (CentOS 7 baseline)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 480
     env:
       MYSQL_VERSION: ${{ inputs.mysql_version || '8.0.46' }}
 
     steps:
-      # 需要 checkout：一是让 hashFiles 能真正取到文件，二是能读 cmake/boost.cmake
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -88,13 +85,11 @@ jobs:
           file mysql-source.tar.gz
           tar -xzf mysql-source.tar.gz
 
-      # 从源码里解析 Boost 版本，避免硬编码；失败则回退 1.77.0
       - name: Resolve and download Boost
         shell: bash -el {0}
         run: |
           set -euo pipefail
           SRC="mysql-${MYSQL_VERSION}"
-
           MAJ=$(grep -oP 'set\(BOOST_MAJOR_VERSION "\K[0-9]+' "$SRC/cmake/boost.cmake" || true)
           MIN=$(grep -oP 'set\(BOOST_MINOR_VERSION "\K[0-9]+' "$SRC/cmake/boost.cmake" || true)
           PAT=$(grep -oP 'set\(BOOST_PATCH_VERSION "\K[0-9]+' "$SRC/cmake/boost.cmake" || true)
@@ -110,16 +105,16 @@ jobs:
           file "$RUNNER_TEMP/boost/boost_${BOOST_UNDER}.tar.gz"
           tar -xzf "$RUNNER_TEMP/boost/boost_${BOOST_UNDER}.tar.gz" -C "$RUNNER_TEMP/boost"
 
-          # 兼容有/无顶层 boost_x_y_z 目录两种打包结构
           if [ -f "$RUNNER_TEMP/boost/boost_${BOOST_UNDER}/boost/version.hpp" ]; then
             BOOST_DIR="$RUNNER_TEMP/boost/boost_${BOOST_UNDER}"
           elif [ -f "$RUNNER_TEMP/boost/boost/version.hpp" ]; then
             BOOST_DIR="$RUNNER_TEMP/boost"
           else
-            echo "Unrecognized Boost layout:"; find "$RUNNER_TEMP/boost" -maxdepth 3 | head -50; exit 1
+            echo "Unrecognized Boost layout:"
+            find "$RUNNER_TEMP/boost" -maxdepth 3 | head -50
+            exit 1
           fi
           grep -q "BOOST_LIB_VERSION" "$BOOST_DIR/boost/version.hpp"
-
           echo "BOOST_DIR=$BOOST_DIR" | tee -a "$GITHUB_ENV"
 
       - name: Configure and build
@@ -127,7 +122,6 @@ jobs:
         run: |
           set -euo pipefail
           test -d "$BOOST_DIR/boost"
-
           cmake -S "mysql-${MYSQL_VERSION}" -B build \
             -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
@@ -149,9 +143,9 @@ jobs:
             -DWITH_UNIT_TESTS=OFF \
             -DWITH_DEBUG=OFF \
             -DINSTALL_MYSQLTESTDIR=
-
           cmake --build build --parallel "$(nproc)"
 
+      # ── 重写：按 PT_DYNAMIC 判定，静态文件跳过并打印文件名 ──────────────
       - name: Stage, bundle runtime libs, patch RPATH
         shell: bash -el {0}
         run: |
@@ -160,36 +154,87 @@ jobs:
           private="$root/lib/private"
           cmake --install build --prefix "$root"
 
-          # 让 ldd 解析 conda 的库，而不是宿主 Ubuntu 的
+          # 让 ldd 优先解析 conda 的库，而不是宿主 Ubuntu 的
           export LD_LIBRARY_PATH="$CONDA_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
+          # 判定标准：存在 PT_DYNAMIC 段。静态 ELF / 脚本 / 归档一律排除
+          is_dynamic() {
+            readelf -d "$1" 2>/dev/null | grep -q 'Dynamic section'
+          }
+
           mkdir -p "$private"
+
+          # 预扫描：打印所有非动态文件，定位 "not a dynamic executable" 的来源
+          nd=0
+          while IFS= read -r -d '' f; do
+            if ! is_dynamic "$f"; then
+              nd=$((nd + 1))
+              printf 'non-dynamic (skipped): %s | %s\n' "$f" "$(file -b "$f" 2>/dev/null | cut -c1-140)"
+            fi
+          done < <(find "$root" -type f -print0)
+          printf 'non-dynamic file count: %d\n' "$nd"
+
           pending=()
           while IFS= read -r -d '' f; do
-            readelf -h "$f" >/dev/null 2>&1 && pending+=("$f")
+            is_dynamic "$f" && pending+=("$f")
           done < <(find "$root" -type f -print0)
+
+          declare -A seen=()
+          declare -A unresolved=()
 
           while ((${#pending[@]})); do
             f="${pending[0]}"; pending=("${pending[@]:1}")
-            out="$(ldd "$f" 2>&1)" || { printf '%s\n' "$out"; exit 1; }
-            grep -q 'not found' <<<"$out" && { printf 'Unresolved in %s:\n%s\n' "$f" "$out"; exit 1; }
+            [[ -n "${seen["$f"]:-}" ]] && continue
+            seen["$f"]=1
+
+            # ldd 返回码非 0 有两种含义（静态 / 缺依赖），必须按输出内容区分
+            out="$(ldd "$f" 2>&1)" || true
+
+            if grep -qiE 'not a dynamic executable|statically linked' <<<"$out"; then
+              printf 'static (skipped): %s\n' "$f"
+              continue
+            fi
+
+            # 缺失依赖（含不带路径的 "libfoo.so => not found"）
+            while IFS= read -r dep; do
+              [[ -n "$dep" ]] && unresolved["$(basename "$dep")"]=1
+            done < <(awk '/=>[[:space:]]*not found/ { print $1 }' <<<"$out")
+
+            # 只打包 conda 前缀下的库
             while IFS= read -r dep; do
               case "$dep" in
                 "$CONDA_PREFIX"/lib/*)
                   dst="$private/$(basename "$dep")"
-                  if [ ! -e "$dst" ]; then cp -L "$dep" "$dst"; pending+=("$dst"); fi
+                  if [ ! -e "$dst" ]; then
+                    cp -L "$dep" "$dst"
+                    pending+=("$dst")
+                  fi
                   ;;
               esac
             done < <(awk '/=> \// { print $3 } /^[[:space:]]*\// { print $1 }' <<<"$out")
           done
 
-          # C++ 运行时必须随包，否则 CentOS 7 的 libstdc++ 满足不了符号
+          # C++ 运行时必须随包（CentOS 7 系统 libstdc++ 最高 GLIBCXX_3.4.19）
           for lib in libstdc++.so.6 libgcc_s.so.1; do
             test -e "$private/$lib" || { printf 'ERROR: %s not bundled\n' "$lib"; exit 1; }
           done
 
+          # 未解析库白名单：由目标系统（glibc 2.17 / CentOS 7）提供
+          allow='^(libc\.so\.6|libm\.so\.6|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1|libnsl\.so\.1|libresolv\.so\.2|libutil\.so\.1|libanl\.so\.1|libgcc_s\.so\.1|libstdc\+\+\.so\.6|libcrypt\.so\.1|libtirpc\.so\.3|libmvec\.so\.3)$'
+          bad=0
+          for dep in "${!unresolved[@]}"; do
+            if [[ "$dep" =~ $allow ]]; then
+              printf 'note: %s provided by target system\n' "$dep"
+            else
+              printf 'ERROR: unresolved dependency not in allowlist: %s\n' "$dep"
+              bad=1
+            fi
+          done
+          [[ $bad -eq 1 ]] && exit 1
+
+          # 重写 RPATH（仅动态 ELF）
           while IFS= read -r -d '' f; do
-            readelf -h "$f" >/dev/null 2>&1 || continue
+            is_dynamic "$f" || continue
             rp="$(realpath --relative-to="$(dirname "$f")" "$private")"
             rl="$(realpath --relative-to="$(dirname "$f")" "$root/lib")"
             patchelf --set-rpath "\$ORIGIN:\$ORIGIN/$rp:\$ORIGIN/$rl" "$f"
@@ -220,13 +265,12 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # 真正的验收：在 glibc 2.17 环境里跑起来
   verify:
     needs: build
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     container:
-      image: centos:7
+      image: quay.io/centos/centos:7
     steps:
       - name: Download artifact
         uses: actions/download-artifact@v4
