@@ -73,11 +73,49 @@ jobs:
             --output mysql-source.tar.gz
           tar -xzf mysql-source.tar.gz
 
-      # ── Configure & compile (Boost downloaded automatically by CMake) ──────
+      # ── Fetch Boost 1.77 manually and pin the exact include root ────────────
+      - name: Download required Boost version
+        shell: bash -el {0}
+        env:
+          HTTPS_PROXY: ${{ secrets.HTTPS_PROXY }}
+          https_proxy: ${{ secrets.HTTPS_PROXY }}
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/boost"
+          mkdir -p "$RUNNER_TEMP/boost"
+
+          curl --fail --location --retry 5 --retry-all-errors \
+            "https://archives.boost.io/release/1.77.0/source/boost_1_77_0.tar.bz2" \
+            --output "$RUNNER_TEMP/boost/boost_1_77_0.tar.bz2"
+
+          # 防止代理返回 HTML 错误页被当成压缩包
+          file "$RUNNER_TEMP/boost/boost_1_77_0.tar.bz2"
+
+          tar -xjf "$RUNNER_TEMP/boost/boost_1_77_0.tar.bz2" -C "$RUNNER_TEMP/boost"
+
+          # 兼容两种压缩包结构：有/无顶层 boost_1_77_0 目录
+          if [ -f "$RUNNER_TEMP/boost/boost_1_77_0/boost/version.hpp" ]; then
+            BOOST_DIR="$RUNNER_TEMP/boost/boost_1_77_0"
+          elif [ -f "$RUNNER_TEMP/boost/boost/version.hpp" ]; then
+            BOOST_DIR="$RUNNER_TEMP/boost"
+          else
+            echo "Boost extraction layout not recognized:"
+            find "$RUNNER_TEMP/boost" -maxdepth 3 | head -50
+            exit 1
+          fi
+
+          grep -q '#define BOOST_LIB_VERSION "1_77"' "$BOOST_DIR/boost/version.hpp"
+          echo "BOOST_DIR=$BOOST_DIR"
+          echo "BOOST_DIR=$BOOST_DIR" >> "$GITHUB_ENV"
+
+      # ── Configure & compile ─────────────────────────────────────────────────
       - name: Configure and build
         shell: bash -el {0}
         run: |
           set -euo pipefail
+          test -d "$BOOST_DIR/boost"
+          ls "$BOOST_DIR/boost/version.hpp"
+
           cmake -S "mysql-${MYSQL_VERSION}" -B build \
             -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
@@ -85,12 +123,12 @@ jobs:
             -DCMAKE_PREFIX_PATH="$CONDA_PREFIX" \
             -DCMAKE_FIND_ROOT_PATH="$CONDA_PREFIX;$CONDA_PREFIX/aarch64-conda-linux-gnu/sysroot" \
             -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY \
-            -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY \
+            -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH \
             -DCMAKE_C_COMPILER=aarch64-conda-linux-gnu-cc \
             -DCMAKE_CXX_COMPILER=aarch64-conda-linux-gnu-c++ \
             -DFORCE_UNSUPPORTED_COMPILER=ON \
-            -DDOWNLOAD_BOOST=1 \
-            -DWITH_BOOST="$RUNNER_TEMP/boost" \
+            -DDOWNLOAD_BOOST=0 \
+            -DWITH_BOOST="$BOOST_DIR" \
             -DWITH_SSL=system \
             -DWITH_ZLIB=system \
             -DWITH_PROTOBUF=bundled \
