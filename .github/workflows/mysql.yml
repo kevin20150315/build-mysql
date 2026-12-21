@@ -43,35 +43,46 @@ jobs:
       - name: 修复 CentOS7 vault 源
         run: |
           set -euxo pipefail
+
+          # 关键：aarch64 走 altarch 分支，x86_64 走主树
+          if [ "$(uname -m)" = "aarch64" ]; then
+            ALT="altarch/"
+          else
+            ALT=""
+          fi
+          echo "repo prefix: ${ALT}7.9.2009"
+
           rm -f /etc/yum.repos.d/*.repo
-          cat > /etc/yum.repos.d/CentOS-Vault.repo <<'EOF'
+          cat > /etc/yum.repos.d/CentOS-Vault.repo <<EOF
           [base]
           name=CentOS-7 Base
-          baseurl=http://vault.centos.org/7.9.2009/os/$basearch/
+          baseurl=http://vault.centos.org/${ALT}7.9.2009/os/\$basearch/
           gpgcheck=0
           enabled=1
           [updates]
           name=CentOS-7 Updates
-          baseurl=http://vault.centos.org/7.9.2009/updates/$basearch/
+          baseurl=http://vault.centos.org/${ALT}7.9.2009/updates/\$basearch/
           gpgcheck=0
           enabled=1
           [extras]
           name=CentOS-7 Extras
-          baseurl=http://vault.centos.org/7.9.2009/extras/$basearch/
+          baseurl=http://vault.centos.org/${ALT}7.9.2009/extras/\$basearch/
           gpgcheck=0
           enabled=1
           [centos-sclo-rh]
           name=CentOS-7 SCLo rh
-          baseurl=http://vault.centos.org/7.9.2009/sclo/$basearch/rh/
-          gpgcheck=0
-          enabled=1
-          [centos-sclo-sclo]
-          name=CentOS-7 SCLo sclo
-          baseurl=http://vault.centos.org/7.9.2009/sclo/$basearch/sclo/
+          baseurl=http://vault.centos.org/${ALT}7.9.2009/sclo/\$basearch/rh/
           gpgcheck=0
           enabled=1
           EOF
+
           sed -i 's/^plugins=1/plugins=0/' /etc/yum.conf
+
+          # 先探测一下能不能拿到元数据，失败立刻暴露
+          curl -sfI "http://vault.centos.org/${ALT}7.9.2009/os/\$basearch/repodata/repomd.xml" \
+
+            || { echo "URL 不可达，请检查前缀"; exit 1; }
+
           yum clean all
           yum makecache
           yum repolist
